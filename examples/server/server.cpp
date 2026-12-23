@@ -603,6 +603,8 @@ int main(int argc, char ** argv) {
             log_message = "JSON parse error " + std::to_string(e.id) + " at byte " + std::to_string(e.byte);
         } catch (std::exception & e) {
             message = e.what();
+            // e.g. "Failed to parse tools: ...; tools = <dump>" or chat diff errors quote the request
+            log_message = log_user_text(message);
         } catch (...) {
             message = "Unknown Exception";
         }

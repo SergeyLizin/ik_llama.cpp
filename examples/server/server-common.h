@@ -94,6 +94,12 @@ using raw_buffer = std::vector<uint8_t>;
 
 void server_log(const char* level, const char* function, int line, const char* message, const json& extra);
 
+// Text that can carry request or response content (prompts, generated text, error messages quoting them)
+// goes to the log only with --verbose.
+static inline std::string log_user_text(const std::string & text) {
+    return server_verbose ? text : std::string("<hidden, use --verbose>");
+}
+
 static const json * json_value_ptr(const json & body, const std::string & key) {
     auto direct = body.find(key);
     if (direct != body.end()) {
@@ -137,7 +143,8 @@ static T json_value(const json& body, const std::string& key, const T& default_v
         catch (NLOHMANN_JSON_NAMESPACE::detail::type_error const& err) {
             std::stringstream ss;
             ss << "Wrong type supplied for parameter '" << key << "'. Expected '" << json(default_value).type_name() << "', using default value: " << err.what();
-            LOG_WARNING(ss.str().c_str(), body);
+            // the request body holds the prompt: log it only with --verbose
+            LOG_WARNING(ss.str().c_str(), server_verbose ? body : json{{"key", key}});
             return default_value;
         }
     }

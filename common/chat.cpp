@@ -533,8 +533,9 @@ std::string common_chat_format_single(const struct common_chat_templates * tmpls
     auto fmt_new_msg             = common_chat_templates_apply(tmpls, inputs).prompt;
     if (fmt_new_msg.size() < fmt_past_msg.size()) {
         LOG_ERR("============================================ Oops: new message is of length %zu, past message is %zu\n", fmt_new_msg.size(), fmt_past_msg.size());
-        LOG_ERR("=== past message: <%s>\n", fmt_past_msg.c_str());
-        LOG_ERR("=== new  message: <%s>\n", fmt_new_msg.c_str());
+        // the formatted messages are the conversation itself: debug level only
+        LOG_DBG("=== past message: <%s>\n", fmt_past_msg.c_str());
+        LOG_DBG("=== new  message: <%s>\n", fmt_new_msg.c_str());
         throw std::runtime_error("Failed to apply chat template");
     }
     // get the diff part
@@ -757,7 +758,8 @@ common_reasoning_format common_reasoning_format_from_name(const std::string & fo
 static void foreach_function(const json & tools, const std::function<void(const json &)> & fn) {
     for (const auto & tool : tools) {
         if (!tool.contains("type") || tool.at("type") != "function" || !tool.contains("function")) {
-            LOG_INF("Skipping tool without function: %s", tool.dump(2).c_str());
+            LOG_INF("%s", "Skipping tool without function\n");
+            LOG_DBG("Skipped tool: %s\n", tool.dump(2).c_str());
             continue;
         }
         fn(tool);

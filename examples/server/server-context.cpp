@@ -877,9 +877,10 @@ const common_chat_msg& server_slot::update_chat_msg(bool is_partial, std::vector
     } catch (const std::exception & e) {
         // An output the chat parser rejects must not kill the server. Surface it as content so
         // the request still completes with what the model generated.
+        // the parser error quotes the generated text after the failure position
         LOG_ERROR("chat parse failed, returning raw text", {
             {"id_slot", id},
-            {"error",   e.what()},
+            {"error",   log_user_text(e.what())},
         });
         new_msg.role    = "assistant";
         new_msg.content = generated_text;
@@ -893,7 +894,8 @@ const common_chat_msg& server_slot::update_chat_msg(bool is_partial, std::vector
             all_diffs = common_chat_msg_diff::compute_diffs(msg_prv_copy, chat_msg, !muse);
         } catch (const std::exception & e) {
             // compute_diffs() rejects non-append-only messages; don't terminate the server.
-            LOG_WRN("%s: failed to compute chat message diffs: %s\n", __func__, e.what());
+            // the diff error quotes the previous and the new message text
+            LOG_WRN("%s: failed to compute chat message diffs: %s\n", __func__, log_user_text(e.what()).c_str());
         }
 
         if (!filter_tool_calls) {
@@ -2859,10 +2861,11 @@ void server_context::send_error(const server_slot& slot, const std::string& erro
 }
 
 void server_context::send_error(const int id_task, const int id_multi, const std::string& error, const enum error_type type, const int32_t n_prompt_tokens, const int32_t n_ctx) {
+    // some errors quote client input (e.g. an invalid banned_regex); the client still gets the full text
     LOG_ERROR("task error", {
         {"id_multi", id_multi},
         {"id_task", id_task},
-        {"error", error},
+        {"error", log_user_text(error)},
         });
 
     auto res = std::make_unique<server_task_result_error>();
@@ -3419,7 +3422,8 @@ void server_context::process_single_task(server_task&& task) {
         slot->embedding = task.embedding;
 
         if (!launch_slot_with_task(*slot, task)) {
-            LOG_ERROR("error while launching slot", task.data);
+            // task.data is the whole request, prompt included
+            LOG_ERROR("error while launching slot", server_verbose ? task.data : json{{"id_task", task.id}});
             break;
         }
     } break;
@@ -5131,7 +5135,7 @@ void server_context::speculative_decoding_accept() {
             LOG_ERROR("speculative sampling failed, releasing slot", {
                 {"id_slot", slot.id},
                 {"id_task", slot.id_task},
-                {"error", e.what()},
+                {"error", log_user_text(e.what())},
             });
             send_error(slot, std::string("sampling error: ") + e.what(), ERROR_TYPE_SERVER);
             slot.release();
@@ -5796,7 +5800,7 @@ void server_context::process_batch_tokens(int32_t & n_batch) {
                 LOG_ERROR("sampling failed, releasing slot", {
                     {"id_slot", slot.id},
                     {"id_task", slot.id_task},
-                    {"error", e.what()},
+                    {"error", log_user_text(e.what())},
                 });
                 send_error(slot, std::string("sampling error: ") + e.what(), ERROR_TYPE_SERVER);
                 slot.release();
