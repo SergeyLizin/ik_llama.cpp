@@ -593,8 +593,13 @@ int main(int argc, char ** argv) {
 
     svr->set_exception_handler([](const httplib::Request &, httplib::Response & res, std::exception_ptr ep) {
         std::string message;
+        // the message for the log: JSON parse errors quote the request text, so log only their id and position
+        std::string log_message;
         try {
             std::rethrow_exception(std::move(ep));
+        } catch (const json::parse_error & e) {
+            message = e.what();
+            log_message = "JSON parse error " + std::to_string(e.id) + " at byte " + std::to_string(e.byte);
         } catch (std::exception & e) {
             message = e.what();
         } catch (...) {
@@ -602,7 +607,8 @@ int main(int argc, char ** argv) {
         }
 
         json formatted_error = format_error_response(message, ERROR_TYPE_SERVER);
-        LOG_ERROR("Got exception", formatted_error);
+        LOG_ERROR("Got exception", (log_message.empty() || server_verbose) ? formatted_error
+                                       : format_error_response(log_message, ERROR_TYPE_SERVER));
         res_err(res, formatted_error);
     });
 
