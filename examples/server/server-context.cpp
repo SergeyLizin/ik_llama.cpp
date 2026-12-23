@@ -16,6 +16,7 @@
 #include <algorithm>
 #include <fstream>
 #include <iostream>
+#include <optional>
 #include <regex>
 #include <exception>
 #include <unordered_map>
@@ -3333,12 +3334,15 @@ static bool load_spilled_checkpoint(server_prompt_checkpoint & ckpt) {
     return true;
 }
 
-static size_t save_server_tokens_to_file(const std::string & filename, const server_tokens & tokens, const std::vector<float> & lora) {
+static size_t save_server_tokens_to_file(const std::string & filename, const server_tokens & tokens, const std::vector<float> & lora,
+                                         const std::vector<llama_token> & system_tokens) {
     std::ofstream file(filename, std::ios::binary);
     json token_json = tokens.to_json();
     token_json["magic"] = LLAMA_SERVER_MAGIC;
     token_json["version"] = LLAMA_SERVER_VERSION;
     token_json["lora"] = lora;
+    // the saved KV cache of the slot starts with the system prompt
+    token_json["system_tokens"] = system_tokens;
     size_t pos = 0;
     if (file.is_open()) {
         file << token_json;
@@ -3348,7 +3352,9 @@ static size_t save_server_tokens_to_file(const std::string & filename, const ser
     return pos;
 }
 
-static size_t load_server_tokens_from_file(const std::string & filename,  server_tokens & tokens, std::vector<float> & lora) {
+// system_tokens is set only if the file records the system prompt
+static size_t load_server_tokens_from_file(const std::string & filename,  server_tokens & tokens, std::vector<float> & lora,
+                                           std::optional<std::vector<llama_token>> & system_tokens) {
     lora.clear();
     std::ifstream file(filename, std::ios::binary);
     if (!file.is_open()) {
@@ -3370,6 +3376,9 @@ static size_t load_server_tokens_from_file(const std::string & filename,  server
     tokens.from_json(token_json);
     if (token_json.contains("lora") && token_json.at("lora").is_array()) {
         lora = token_json.at("lora").get<std::vector<float>>();
+    }
+    if (token_json.contains("system_tokens")) {
+        system_tokens = token_json.at("system_tokens").get<std::vector<llama_token>>();
     }
 
     return pos;
@@ -3575,7 +3584,7 @@ void server_context::process_single_task(server_task&& task) {
 
         std::string filename = task.data.at("filename");
         std::string filepath = task.data.at("filepath");
-        save_server_tokens_to_file(filepath+".tokens.json", slot->cache_tokens, slot->lora);
+        save_server_tokens_to_file(filepath+".tokens.json", slot->cache_tokens, slot->lora, system_tokens);
         create_checkpoint(*slot);
         size_t saved = save_checkpoints_to_file(filepath + ".checkpoints", slot->server_cached_prompt.checkpoints);
 
@@ -3623,8 +3632,18 @@ void server_context::process_single_task(server_task&& task) {
 
         server_tokens tokens;
         std::vector<float> lora;
-        const bool has_tokens = load_server_tokens_from_file(filepath+".tokens.json", tokens, lora) != 0;
-        // the saved KV includes the system prompt, which must match the default scales
+        std::optional<std::vector<llama_token>> saved_system_tokens;
+        const bool has_tokens = load_server_tokens_from_file(filepath+".tokens.json", tokens, lora, saved_system_tokens) != 0;
+        // the saved KV includes the system prompt, which must match the current one;
+        // files without this record (saved by older versions) can only be used without a system prompt
+        if (saved_system_tokens.value_or(std::vector<llama_token>()) != system_tokens) {
+            send_error(task, saved_system_tokens
+                ? "Unable to restore slot, the file was saved with a different system prompt"
+                : "Unable to restore slot, the file does not record its system prompt; save it again with the current system prompt",
+                ERROR_TYPE_INVALID_REQUEST);
+            break;
+        }
+        // the system prompt KV must also have been computed with the default scales
         if (!system_prompt.empty() && lora != default_lora()) {
             send_error(task, "Unable to restore slot, the file was not saved with the LoRA scales of the current system prompt", ERROR_TYPE_INVALID_REQUEST);
             break;
