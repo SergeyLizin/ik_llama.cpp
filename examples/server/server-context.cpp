@@ -3874,6 +3874,10 @@ void server_context::on_finish_multitask(const server_task_multi& multitask) {
 }
 
 void server_context::print_tokens(const server_tokens& prompt, const server_tokens& cache, size_t start1, size_t start2, size_t length) {
+    // Prompt and cache text may hold user data: print it only with --verbose (ik_llama.cpp#3284).
+    if (!server_verbose) {
+        return;
+    }
     if (cache.size() > start2) {
         LLAMA_LOG_INFO("cache : %s\n", cache.detokenize(ctx, true, start2, length).c_str());
     }
