@@ -318,10 +318,11 @@ static void log_server_request(const httplib::Request & req, const httplib::Resp
         {"status",      res.status},
         {"method",      req.method},
         {"path",        req.path},
-        {"params",      req.params},
     });
 
+    // query and form parameters may hold user data: a form-encoded POST puts the whole body here
     LOG_VERBOSE("request", {
+        {"params",   req.params},
         {"request",  req.body},
         {"response", res.body},
     });
