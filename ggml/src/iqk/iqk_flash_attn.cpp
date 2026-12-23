@@ -542,6 +542,29 @@ extern "C" IQK_API bool iqk_flash_attn_noalibi(int type_q, int type_mask, float 
         }
     }
 
+    if (neq1 > 1 && mask && nek1 > 256) {
+        // skip the K/V rows that are masked out for all queries
+        constexpr uint16_t h_inf = 0xfc00;
+        auto umask = (const uint16_t *)mask;
+        int lo = nek1, hi = 0;
+        for (int j = 0; j < neq1; ++j) {
+            auto row = (const uint16_t *)((const char *)umask + size_t(j)*stride_m);
+            for (int i = 0; i < lo; ++i) if (row[i] != h_inf) { lo = i; break; }
+            for (int i = nek1; i > hi; --i) if (row[i-1] != h_inf) { hi = i; break; }
+        }
+        if (lo < hi) {
+            lo &= ~31;
+            hi = std::min(nek1, (hi + 31) & ~31);
+            if (hi - lo <= 3*nek1/4 && (hi - lo)%32 == 0) {
+                k = (const char *)k + int64_t(lo)*stride_k;
+                v = (const char *)v + int64_t(lo)*stride_v;
+                mask = (const uint16_t *)mask + lo;
+                if (key_positions) key_positions += lo;
+                nek1 = hi - lo;
+            }
+        }
+    }
+
     int rk2 = neq2/nek2;
     int rv2 = neq2/nev2;
     int rk3 = neq3/nek3;
