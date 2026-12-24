@@ -545,17 +545,22 @@ extern "C" IQK_API bool iqk_flash_attn_noalibi(int type_q, int type_mask, float 
     if (neq1 > 1 && mask && nek1 > 256) {
         // skip the K/V rows that are masked out for all queries
         constexpr uint16_t h_inf = 0xfc00;
-        auto umask = (const uint16_t *)mask;
+        const int max_keep = 3*nek1/4;
         int lo = nek1, hi = 0;
-        for (int j = 0; j < neq1; ++j) {
-            auto row = (const uint16_t *)((const char *)umask + size_t(j)*stride_m);
+        auto scan_row = [&](int j) {
+            auto row = (const uint16_t *)((const char *)mask + size_t(j)*stride_m);
             for (int i = 0; i < lo; ++i) if (row[i] != h_inf) { lo = i; break; }
             for (int i = nek1; i > hi; --i) if (row[i-1] != h_inf) { hi = i; break; }
+        };
+        scan_row(0);
+        scan_row(neq1 - 1);
+        for (int j = 1; j < neq1 - 1 && hi - lo <= max_keep; ++j) {
+            scan_row(j);
         }
         if (lo < hi) {
             lo &= ~31;
             hi = std::min(nek1, (hi + 31) & ~31);
-            if (hi - lo <= 3*nek1/4 && (hi - lo)%32 == 0) {
+            if (hi - lo <= max_keep && (hi - lo)%32 == 0) {
                 k = (const char *)k + int64_t(lo)*stride_k;
                 v = (const char *)v + int64_t(lo)*stride_v;
                 mask = (const uint16_t *)mask + lo;
