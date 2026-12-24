@@ -587,9 +587,10 @@ extern "C" IQK_API bool iqk_flash_attn_noalibi(int type_q, int type_mask, float 
             scan_row(j);
         }
         if (lo < hi) {
-            lo &= ~31;
-            hi = std::min(nek1, (hi + 31) & ~31);
-            if (hi - lo <= max_keep && (hi - lo)%32 == 0) {
+            // keep the 256-cell grid of the cache, so the kernel picks the same K step and blocks
+            lo &= ~255;
+            hi = std::min(nek1, (hi + 255) & ~255);
+            if (hi - lo <= max_keep) {
                 k = (const char *)k + int64_t(lo)*stride_k;
                 v = (const char *)v + int64_t(lo)*stride_v;
                 mask = (const uint16_t *)mask + lo;
