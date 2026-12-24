@@ -1222,6 +1222,9 @@ int main(int argc, char ** argv) {
             try {
                 std::vector<server_task> tasks;
 
+                // reject malformed fields here with 400, before the task reaches the slot
+                server_validate_completion_params(data);
+
                 const auto& prompt = data.at("prompt");
 
                 // process prompt

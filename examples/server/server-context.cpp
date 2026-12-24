@@ -1639,7 +1639,14 @@ bool server_context::launch_slot_with_task(server_slot& slot, server_task& task)
     {
         auto it = data.find("chat_format");
         if (it != data.end()) {
-            slot.params.chat_parser_params.format = static_cast<common_chat_format>(it->get<int>());
+            if (!it->is_number_integer()) {
+                throw std::runtime_error("Error: chat_format must be an integer");
+            }
+            const int64_t format = it->get<int64_t>();
+            if (format < 0 || format >= COMMON_CHAT_FORMAT_COUNT) {
+                throw std::runtime_error("Error: chat_format out of range: " + std::to_string(format));
+            }
+            slot.params.chat_parser_params.format = static_cast<common_chat_format>(format);
             LLAMA_LOG_DEBUG("Chat format: %s\n", common_chat_format_name(slot.params.chat_parser_params.format));
         }
         else {
@@ -3421,7 +3428,17 @@ void server_context::process_single_task(server_task&& task) {
         slot->infill = task.infill;
         slot->embedding = task.embedding;
 
-        if (!launch_slot_with_task(*slot, task)) {
+        bool launched = false;
+        try {
+            launched = launch_slot_with_task(*slot, task);
+        } catch (const std::exception & e) {
+            // a malformed request field (wrong JSON type, out-of-range value, bad
+            // chat parser, ...) must fail this request only, not terminate the
+            // whole process: the slot has not been marked busy yet
+            // (command is still SLOT_COMMAND_NONE), so it stays available
+            send_error(task, e.what(), ERROR_TYPE_INVALID_REQUEST);
+        }
+        if (!launched) {
             // task.data is the whole request, prompt included
             LOG_ERROR("error while launching slot", server_verbose ? task.data : json{{"id_task", task.id}});
             break;
