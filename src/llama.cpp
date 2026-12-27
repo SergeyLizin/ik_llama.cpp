@@ -739,8 +739,8 @@ static void why_not_reuse_previous(const llama_batch & u_batch, const llama_cont
 
 bool llama_context::can_reuse_graph(const llama_batch & u_batch, uint64_t seq_fingerprint, uint64_t model_state_hash) {
     if (!cparams.graph_reuse) return false;
-    // encoder graphs and mean pooling depend on the sequence layout of the batch
-    if (!model.hparams.causal_attn || (cparams.embeddings && cparams.pooling_type == LLAMA_POOLING_TYPE_MEAN)) return false;
+    // encoder graphs and pooled-embedding graphs depend on the sequence layout of the batch
+    if (!model.hparams.causal_attn || (cparams.embeddings && cparams.pooling_type != LLAMA_POOLING_TYPE_NONE)) return false;
     if (qsa_pooled_stale) return false; // the rebuild needs a graph with the full pooling window
     auto the_prev = cparams.mtp_op_type == MTP_OP_NONE ? prev.get() : prev_mtp.get();
     if (!the_prev || !the_prev->graph) return false;
@@ -994,8 +994,8 @@ int llama_context::max_nodes(int n_tokens, int n_kv) const {
         max_nodes += 8 * model.hparams.n_layer * (cparams.n_seq_max - 1);
     }
     max_nodes += llama_openpangu_chunked_graph_nodes(model, cparams, n_tokens, n_kv);
-    if (!model.hparams.causal_attn && cparams.flash_attn) {
-        // build_bert: per-sequence attention adds about 10 nodes per sequence and layer
+    if ((!model.hparams.causal_attn || cparams.embeddings) && cparams.flash_attn) {
+        // build_bert, build_qwen3 (embeddings): per-sequence attention adds about 10 nodes per sequence and layer
         max_nodes += 10 * model.hparams.n_layer * std::max<int>(1, std::min<int>(n_tokens, cparams.n_seq_max));
     }
     if (model.arch == LLM_ARCH_MINIMAX_M3 && !kv_self.kr_l.empty()) {
@@ -7658,6 +7658,16 @@ static void llama_set_inputs(llama_context & lctx, const llama_batch & batch) {
         (hparams.causal_attn || !cparams.causal_attn) &&
         "causal attention is not supported by this model"
     );
+
+    if (lctx.inp_KQ_mask_seq) {
+        GGML_ASSERT(ggml_backend_buffer_is_host(lctx.inp_KQ_mask_seq->buffer));
+        auto data = (ggml_half *)lctx.inp_KQ_mask_seq->data;
+        const int64_t nk = lctx.inp_KQ_mask_seq->ne[0], nq = lctx.inp_KQ_mask_seq->ne[1];
+        const ggml_half h_inf = ggml_fp32_to_fp16(-INFINITY), h_zero = ggml_fp32_to_fp16(0.0f);
+        for (int64_t j = 0; j < nq; ++j) {
+            for (int64_t i = 0; i < nk; ++i) data[j*nk + i] = i <= j ? h_zero : h_inf;
+        }
+    }
 
     if (lctx.inp_KQ_mask || lctx.inp_KQ_mask_swa || lctx.inp_KQ_mask_swa_win) {
 #if IK_PRINT_TIMING == 2
