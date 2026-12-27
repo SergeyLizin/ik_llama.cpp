@@ -131,6 +131,7 @@ void llm_build_context::init() {
         lctx.inp_KQ_mask     = nullptr;
         lctx.inp_KQ_mask_swa = nullptr;
         lctx.inp_KQ_mask_swa_win = nullptr;
+        lctx.inp_KQ_mask_seq = nullptr;
         lctx.swa_window_view = {};
         lctx.inp_K_shift     = nullptr;
         lctx.inp_mean        = nullptr;
@@ -621,6 +622,84 @@ ggml_tensor * llm_build_context::build_inp_KQ_mask(bool causal) {
     ggml_set_input(lctx.inp_KQ_mask);
 
     return flash_attn ? ggml_cast(ctx0, lctx.inp_KQ_mask, GGML_TYPE_F16) : lctx.inp_KQ_mask;
+}
+
+// Runs of tokens that belong to one sequence. Empty if a token has more than one sequence id,
+// a sequence is split into several runs, there are more than n_seq_max runs, or (with require_pos0) the positions of a run are not
+// 0, 1, 2, ... (i.e. the sequence has tokens in the KV cache from an earlier batch).
+std::vector<std::pair<int, int>> llm_build_context::build_seq_runs(bool require_pos0) const {
+    std::vector<std::pair<int, int>> runs;
+    // the CUDA kernels need more padding than there is between the sequences, see fa_kv_padding()
+    if (fa_kv_padding() != 32) return runs;
+    if (!batch.seq_id || !batch.n_seq_id || n_tokens <= 0) return runs;
+    std::vector<llama_seq_id> seen;
+    for (int i = 0; i < n_tokens; ++i) {
+        if (batch.n_seq_id[i] != 1) return {};
+        const llama_seq_id sid = batch.seq_id[i][0];
+        if (i > 0 && sid == batch.seq_id[i-1][0]) {
+            if (require_pos0 && (!batch.pos || batch.pos[i] != runs.back().second)) return {};
+            runs.back().second++;
+            continue;
+        }
+        for (auto s : seen) if (s == sid) return {};
+        if (require_pos0 && (!batch.pos || batch.pos[i] != 0)) return {};
+        seen.push_back(sid);
+        runs.push_back({i, 1});
+    }
+    // max_nodes() has room for n_seq_max sequences
+    if (runs.size() > cparams.n_seq_max) return {};
+    return runs;
+}
+
+// Causal F16 mask shared by all sequences of a batch: entry (q, k) = 0 for k <= q, -INF otherwise.
+// Each sequence uses its top-left corner.
+ggml_tensor * llm_build_context::build_inp_KQ_mask_seq(int max_len) {
+    lctx.inp_KQ_mask_seq = ggml_new_tensor_2d(ctx0, GGML_TYPE_F16, GGML_PAD(max_len, 32), GGML_PAD(max_len, GGML_KQ_MASK_PAD));
+    cb(lctx.inp_KQ_mask_seq, "KQ_mask_seq", -1);
+    ggml_set_input(lctx.inp_KQ_mask_seq);
+    return lctx.inp_KQ_mask_seq;
+}
+
+// Flash attention computed separately for every run of tokens of one sequence (no KV cache).
+// Q: [d, n_head, n_tokens], K, V: [d, n_head_kv, n_tokens] (F32, any strides).
+// With causal_mask, K/V are padded so that every sequence sees a multiple of 32 keys (the iqk FA
+// kernels need that when there is a mask); the padded keys are masked out.
+// Returns [d_v*n_head, n_tokens].
+ggml_tensor * llm_build_context::build_attn_per_seq(const std::vector<std::pair<int, int>> & runs,
+        ggml_tensor * Q, ggml_tensor * K, ggml_tensor * V, ggml_tensor * causal_mask, float kq_scale, int il) {
+    if (causal_mask) {
+        if (!ggml_is_contiguous(K)) K = ggml_cont(ctx0, K);
+        if (!ggml_is_contiguous(V)) V = ggml_cont(ctx0, V);
+        K = ggml_pad(ctx0, K, 0, 0, 32, 0);
+        V = ggml_pad(ctx0, V, 0, 0, 32, 0);
+    }
+    ggml_tensor * Kh = ggml_cast(ctx0, K, GGML_TYPE_F16);
+    ggml_tensor * Vh = ggml_cast(ctx0, V, GGML_TYPE_F16);
+    const int64_t dk = Q->ne[0], dv = V->ne[0];
+    std::vector<ggml_tensor *> parts;
+    parts.reserve(runs.size());
+    for (auto [i0, len] : runs) {
+        const int nkv = causal_mask ? GGML_PAD(len, 32) : len;
+        auto q = ggml_permute(ctx0, ggml_view_3d(ctx0, Q,  dk, Q->ne[1],  len, Q->nb[1],  Q->nb[2],  i0*Q->nb[2]),  0, 2, 1, 3);
+        auto k = ggml_permute(ctx0, ggml_view_3d(ctx0, Kh, dk, Kh->ne[1], nkv, Kh->nb[1], Kh->nb[2], i0*Kh->nb[2]), 0, 2, 1, 3);
+        auto v = ggml_permute(ctx0, ggml_view_3d(ctx0, Vh, dv, Vh->ne[1], nkv, Vh->nb[1], Vh->nb[2], i0*Vh->nb[2]), 0, 2, 1, 3);
+        ggml_tensor * m = nullptr;
+        if (causal_mask) {
+            m = ggml_view_2d(ctx0, causal_mask, nkv, GGML_PAD(len, GGML_KQ_MASK_PAD), causal_mask->nb[1], 0);
+        }
+        auto o = ggml_flash_attn_ext(ctx0, q, k, v, m, kq_scale, hparams.f_max_alibi_bias, 0.0f);
+        ggml_flash_attn_ext_set_prec(o, GGML_PREC_F32);
+        parts.push_back(ggml_reshape_2d(ctx0, o, dv*Q->ne[1], len));
+    }
+    // pairwise concatenation along the token dimension (log2(n_seq) copies instead of n_seq)
+    while (parts.size() > 1) {
+        std::vector<ggml_tensor *> next;
+        for (size_t j = 0; j + 1 < parts.size(); j += 2) next.push_back(ggml_concat(ctx0, parts[j], parts[j+1], 1));
+        if (parts.size() % 2) next.push_back(parts.back());
+        parts.swap(next);
+    }
+    cb(parts[0], "fa_seq", il);
+    return parts[0];
 }
 
 // Number of keys per sequence that flash attention needs without a KV cache: the iqk kernels take

@@ -226,6 +226,13 @@ struct llm_build_context {
 
     ggml_tensor * build_inp_KQ_mask_enc_fa();
 
+    std::vector<std::pair<int, int>> build_seq_runs(bool require_pos0) const;
+
+    ggml_tensor * build_inp_KQ_mask_seq(int max_len);
+
+    ggml_tensor * build_attn_per_seq(const std::vector<std::pair<int, int>> & runs,
+            ggml_tensor * Q, ggml_tensor * K, ggml_tensor * V, ggml_tensor * causal_mask, float kq_scale, int il);
+
     ggml_tensor * build_inp_KQ_mask_swa(bool causal = true);
 
     ggml_tensor * build_inp_KQ_mask_swa_win(int64_t n_kv_win, bool causal = true);

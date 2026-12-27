@@ -17,8 +17,23 @@ ggml_cgraph * llm_build_context::build_qwen3() {
     // inp_pos - contains the positions
     struct ggml_tensor * inp_pos = build_inp_pos();
 
+    // Pooled embeddings of sequences that start in this batch: attention per sequence without reading the
+    // KV cache, so packing several texts costs sum(len_s^2) instead of n_tokens*n_kv.
+    std::vector<std::pair<int, int>> seq_runs;
+    if (cparams.embeddings && cparams.pooling_type != LLAMA_POOLING_TYPE_NONE && cparams.flash_attn &&
+        model.split_mode != LLAMA_SPLIT_MODE_GRAPH) {
+        seq_runs = build_seq_runs(true);
+    }
+    const bool per_seq_attn = !seq_runs.empty();
+    ggml_tensor * KQ_mask_seq = nullptr;
+    if (per_seq_attn) {
+        int max_len = 0;
+        for (auto & r : seq_runs) max_len = std::max(max_len, r.second);
+        KQ_mask_seq = build_inp_KQ_mask_seq(max_len);
+    }
+
     // KQ_mask (mask for 1 head, it will be broadcasted to all heads)
-    struct ggml_tensor * KQ_mask = build_inp_KQ_mask();
+    struct ggml_tensor * KQ_mask = per_seq_attn ? nullptr : build_inp_KQ_mask();
 
     ggml_tensor * rope_cache = nullptr;
     if (model.split_mode != LLAMA_SPLIT_MODE_GRAPH && cparams.rope_cache &&
@@ -32,7 +47,42 @@ ggml_cgraph * llm_build_context::build_qwen3() {
     for (int il = 0; il < n_layer; ++il) {
         struct ggml_tensor * inpSA = inpL;
 
-        if (!rope_cache) {
+        if (per_seq_attn) {
+            cur = llm_build_norm(ctx0, inpL, hparams, model.layers[il].attn_norm, NULL, LLM_NORM_RMS, cb, il);
+            cb(cur, "attn_norm", il);
+            auto [Qcur, Kcur, Vcur] = llm_build_mul_mat_qkv(gf, cur,
+                    model.layers[il].wqkv, nullptr,
+                    model.layers[il].wqk, nullptr,
+                    model.layers[il].wq, nullptr,
+                    model.layers[il].wk, nullptr,
+                    model.layers[il].wv, nullptr,
+                    model.layers[il].attn_q_norm, model.layers[il].attn_k_norm, 0, il);
+            if (rope_cache) {
+                Qcur = ggml_rope_fast(ctx0, Qcur, rope_cache);
+                Kcur = ggml_rope_fast(ctx0, Kcur, rope_cache);
+            } else {
+                Qcur = ggml_rope_ext(ctx0, Qcur, inp_pos, nullptr, n_rot, rope_type, n_ctx_orig, freq_base, freq_scale,
+                        ext_factor, attn_factor, beta_fast, beta_slow);
+                Kcur = ggml_rope_ext(ctx0, Kcur, inp_pos, nullptr, n_rot, rope_type, n_ctx_orig, freq_base, freq_scale,
+                        ext_factor, attn_factor, beta_fast, beta_slow);
+            }
+            cb(Qcur, "Qcur", il);
+            cb(Kcur, "Kcur", il);
+            ggml_tensor * V3 = Vcur->ne[2] > 1 ? Vcur
+                : ggml_view_3d(ctx0, Vcur, n_embd_head, hparams.n_head_kv(il), n_tokens, n_embd_head*ggml_element_size(Vcur), Vcur->nb[1], 0);
+            // attention does not read the KV cache here, but a sequence may continue in the next ubatch or batch
+            llm_build_kv_store(lctx, ctx0, hparams, cparams, kv_self, gf, Kcur, Vcur, n_tokens, kv_head, cb, il);
+            cur = build_attn_per_seq(seq_runs, Qcur, Kcur, V3, KQ_mask_seq, 1.0f/sqrtf(float(n_embd_head)), il);
+            cur = llm_build_lora_mm(lctx, ctx0, model.layers[il].wo, cur);
+            if (model.layers[il].bo) cur = ggml_add(ctx0, cur, model.layers[il].bo);
+            cb(cur, "kqv_out", il);
+            if (il == n_layer - 1 && inp_out_ids) {
+                cur   = ggml_get_rows(ctx0, cur,   inp_out_ids);
+                inpSA = ggml_get_rows(ctx0, inpSA, inp_out_ids);
+            }
+            cur = ggml_add(ctx0, cur, inpSA);
+            cb(cur, "attn_with_inp", il);
+        } else if (!rope_cache) {
             cur = build_std_attention(gf, model.layers[il].attn_norm, inpL,
                     inp_pos, il == n_layer-1 && n_tokens > 1 ? inp_out_ids : nullptr, nullptr,
                     KQ_mask, nullptr, nullptr, 1.0f/sqrtf(float(n_embd_head)), 0.0f, 0, il, true, false, true);
@@ -73,7 +123,7 @@ ggml_cgraph * llm_build_context::build_qwen3() {
             }
         }
 
-        if (il == n_layer - 1 && rope_cache && inp_out_ids) {
+        if (il == n_layer - 1 && rope_cache && inp_out_ids && !per_seq_attn) {
             // skip computing output for unused tokens
             struct ggml_tensor * inp_out_ids = build_inp_out_ids();
             cur   = ggml_get_rows(ctx0,   cur, inp_out_ids);
