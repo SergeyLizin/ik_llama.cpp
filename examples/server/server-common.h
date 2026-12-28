@@ -94,6 +94,12 @@ using raw_buffer = std::vector<uint8_t>;
 
 void server_log(const char* level, const char* function, int line, const char* message, const json& extra);
 
+// Text that can carry request or response content (prompts, generated text, error messages quoting them)
+// goes to the log only with --verbose.
+static inline std::string log_user_text(const std::string & text) {
+    return server_verbose ? text : std::string("<hidden, use --verbose>");
+}
+
 static const json * json_value_ptr(const json & body, const std::string & key) {
     auto direct = body.find(key);
     if (direct != body.end()) {
