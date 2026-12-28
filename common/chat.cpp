@@ -764,7 +764,8 @@ common_reasoning_format common_reasoning_format_from_name(const std::string & fo
 static void foreach_function(const json & tools, const std::function<void(const json &)> & fn) {
     for (const auto & tool : tools) {
         if (!tool.contains("type") || tool.at("type") != "function" || !tool.contains("function")) {
-            LOG_INF("Skipping tool without function: %s", tool.dump(2).c_str());
+            LOG_INF("%s", "Skipping tool without function\n");
+            LOG_DBG("Skipped tool: %s\n", tool.dump(2).c_str());
             continue;
         }
         fn(tool);
